@@ -476,6 +476,17 @@ impl CameraHandler {
 #[async_trait::async_trait]
 impl Handler for CameraHandler {
     async fn read(&self, iid: u64) -> Result<Value> {
+        // StreamingStatus is stored, but derived truth is what the controller needs: a
+        // controller that dies without sending END (crash, sleep, killed avconferenced)
+        // leaves IN_USE behind, and the Home app then refuses to negotiate at all
+        // ("Camera In Use"). With no live session the answer is Available.
+        let is_status = {
+            let acc = self.accessory.read().unwrap();
+            acc.find(iid).is_some_and(|c| c.ty == u::STREAMING_STATUS)
+        };
+        if is_status && self.sessions.active() == 0 {
+            self.set_streaming_status(0);
+        }
         let acc = self.accessory.read().unwrap();
         let c = acc.find(iid).ok_or_else(|| anyhow!("unknown iid {iid}"))?;
         Ok(c.value.clone())
