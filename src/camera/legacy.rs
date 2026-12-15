@@ -40,7 +40,12 @@ fn push_list(mut t: Tlv8, tag: u8, items: &[Vec<u8>]) -> Tlv8 {
 pub fn supported_video_tlv(max: MaxResolution) -> Vec<u8> {
     let params = push_list(Tlv8::new(), 1, &[vec![PROFILE_MAIN], vec![PROFILE_HIGH]]);
     let params = push_list(params, 2, &[vec![LEVEL_3_1], vec![LEVEL_4_0]])
-        .push_u8(3, 1) // packetization mode 1 = interleaved (matches Apple Home negotiation)
+        // HAP spec: packetization mode 0 = non-interleaved (what our RTP stream is: FU-A /
+        // STAP-A without interleaving). Advertising 1 (interleaved) leaves the Home app's
+        // H264-Packetization intersection empty ("No compatible elements for
+        // H264-Packetization" -> "Failed to select video config", HMErrorDomain 1044) as
+        // soon as a controller caches this configuration.
+        .push_u8(3, 0) // packetization mode 0 = non-interleaved
         .encode();
     // ponytail: 640x360 is the second entry in RESOLUTIONS; "360p" only advertises that one.
     let advertised = match max {
@@ -353,7 +358,7 @@ mod tests {
         let p = Tlv8::parse(c.get(2).unwrap()).unwrap();
         assert_eq!(p.get_all(1), [&[1u8][..], &[2][..]]); // Main, High
         assert_eq!(p.get_all(2), [&[0u8][..], &[2][..]]); // 3.1, 4.0
-        assert_eq!(p.get_u8(3).unwrap(), Some(1)); // packetization mode 1 (Apple Home fix)
+        assert_eq!(p.get_u8(3).unwrap(), Some(0)); // packetization mode 0 = non-interleaved
         let dims: Vec<_> = c
             .get_all(3)
             .iter()
