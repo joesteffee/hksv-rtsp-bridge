@@ -354,8 +354,15 @@ impl Server {
             ("GET", "/accessories") => {
                 Response::json(200, &self.accessory.read().unwrap().to_json())
             }
-            ("GET", "/characteristics") => self.get_chars(id, req.query()).await,
-            ("PUT", "/characteristics") => self.put_chars(id, st, &req.body).await,
+            ("GET", "/characteristics") => {
+                tracing::info!(peer = id, query = %req.query(), "read characteristics");
+                self.get_chars(id, req.query()).await
+            }
+            ("PUT", "/characteristics") => {
+                let body: String = String::from_utf8_lossy(&req.body).chars().take(300).collect();
+                tracing::info!(peer = id, body = %body, "put characteristics");
+                self.put_chars(id, st, &req.body).await
+            }
             ("PUT", "/prepare") => prepare(st, &req.body),
             ("POST", "/pairings") => return self.pairings(st, &req.body),
             ("POST", "/resource") => self.resource(&req.body).await,

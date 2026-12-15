@@ -85,6 +85,7 @@ pub struct CameraHandler {
     pub sessions: Arc<Sessions>,
     pub webrtc: Arc<webrtc::WebRtc>,
     pub hds: Arc<crate::hds::HdsServer>,
+    pub notifier: crate::hap::server::Notifier,
 }
 
 /// TLV8/Data as hex (the model carries them as base64); the rest as JSON. Max. 512 characters.
@@ -340,6 +341,31 @@ impl CameraHandler {
             .is_none_or(|c| c.value.as_bool().unwrap_or(true))
     }
 
+    /// StreamingStatus (120): 0 = available, 1 = in use. HAP-NodeJS flips it at Setup
+    /// Endpoints and sends the characteristic event; HomeKit's camera client reads it.
+    fn set_streaming_status(&self, status: u8) {
+        let v = {
+            let mut acc = self.accessory.write().unwrap();
+            let Some(c) = acc
+                .services
+                .iter_mut()
+                .filter(|s| s.ty == u::CAMERA_RTP_STREAM_MANAGEMENT)
+                .flat_map(|s| &mut s.chars)
+                .find(|c| c.ty == u::STREAMING_STATUS)
+            else {
+                return;
+            };
+            let v = services::b64(&legacy::streaming_status_tlv(status));
+            if c.value == v {
+                return;
+            }
+            c.value = v.clone();
+            tracing::info!(iid = c.iid, status, "StreamingStatus updated");
+            (c.iid, v)
+        };
+        self.notifier.notify(v.0, v.1);
+    }
+
     /// Setup Endpoints: `None` if it could not be handled (the caller responds with an error).
     fn setup_endpoints(&self, raw: &[u8]) -> Option<Vec<u8>> {
         let req = match setup_endpoints::parse_request(raw) {
@@ -360,6 +386,7 @@ impl CameraHandler {
                     "Setup Endpoints ok, session {}, controller {controller}",
                     hex::encode(&sid[..4])
                 );
+                self.set_streaming_status(1);
                 Some(resp)
             }
             Err(e) => {
@@ -377,6 +404,9 @@ impl CameraHandler {
             0 => {
                 // End: an already-ended session is not an error.
                 self.sessions.end(sid).await;
+                if self.sessions.active() == 0 {
+                    self.set_streaming_status(0);
+                }
                 Status::Success
             }
             // Reconfigure: HAP-NodeJS does not implement it and go2rtc ignores everything except Start/End;
@@ -570,6 +600,7 @@ mod tests {
                 Arc::new(|_| {}),
             ),
             hds: crate::hds::HdsServer::new(),
+            notifier: crate::hap::server::Notifier::new(),
         }
     }
 

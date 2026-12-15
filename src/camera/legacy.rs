@@ -40,7 +40,7 @@ fn push_list(mut t: Tlv8, tag: u8, items: &[Vec<u8>]) -> Tlv8 {
 pub fn supported_video_tlv(max: MaxResolution) -> Vec<u8> {
     let params = push_list(Tlv8::new(), 1, &[vec![PROFILE_MAIN], vec![PROFILE_HIGH]]);
     let params = push_list(params, 2, &[vec![LEVEL_3_1], vec![LEVEL_4_0]])
-        .push_u8(3, 0) // packetization mode 0 = non-interleaved
+        .push_u8(3, 1) // packetization mode 1 = interleaved (matches Apple Home negotiation)
         .encode();
     // ponytail: 640x360 is the second entry in RESOLUTIONS; "360p" only advertises that one.
     let advertised = match max {
@@ -261,8 +261,21 @@ pub fn legacy_ffmpeg_args(
             ]);
             add(&["-vf", &format!("scale={w}:{h}"), "-pix_fmt", "yuv420p"]);
             add(&["-profile:v", profile, "-level:v", level]);
-            // SPS/PPS on every keyframe: HAP's RTP carries no SDP.
-            add(&["-x264-params", "repeat-headers=1"]);
+            // ultrafast disables CABAC and the 8x8 transform. `-profile:v`
+            // only sets a ceiling, so enable the tools needed to signal the
+            // actual profile selected in the HomeKit negotiation.
+            // One slice per frame. `-tune zerolatency` enables sliced threads, so x264
+            // emits one slice per thread (10-11 slices per frame on this host). The
+            // HomeKit receiver caps slices per frame: AVConference drops every frame
+            // with "*** BAD FRAME -- iSlices >= MAX_SLICES Stop!" / "reason:Too many
+            // slices" and never assembles a picture. sliced-threads=0 (slices=1 is
+            // ignored while sliced threads are on) gives one slice per frame.
+            let x264 = match profile {
+                "high" => "repeat-headers=1:cabac=1:8x8dct=1:sliced-threads=0",
+                "main" => "repeat-headers=1:cabac=1:sliced-threads=0",
+                _ => "repeat-headers=1:sliced-threads=0",
+            };
+            add(&["-x264-params", x264]);
         }
         HwAccel::Vaapi => {
             add(&["-vaapi_device", "/dev/dri/renderD128"]);
@@ -340,7 +353,7 @@ mod tests {
         let p = Tlv8::parse(c.get(2).unwrap()).unwrap();
         assert_eq!(p.get_all(1), [&[1u8][..], &[2][..]]); // Main, High
         assert_eq!(p.get_all(2), [&[0u8][..], &[2][..]]); // 3.1, 4.0
-        assert_eq!(p.get_u8(3).unwrap(), Some(0));
+        assert_eq!(p.get_u8(3).unwrap(), Some(1)); // packetization mode 1 (Apple Home fix)
         let dims: Vec<_> = c
             .get_all(3)
             .iter()
@@ -392,6 +405,16 @@ mod tests {
         assert!(a.contains("-payload_type 99 -ssrc 7"));
         assert!(a.contains("srtp://192.168.50.18:56941?rtcpport=56941&pkt_size=1378"));
         assert!(!a.contains("libopus") && !a.contains("h264_vaapi"));
+    }
+
+    #[test]
+    fn legacy_x264_encodes_a_single_slice_per_frame() {
+        // -tune zerolatency turns on sliced threads (one slice per thread, 10-11 here);
+        // AVConference rejects frames with too many slices ("iSlices >= MAX_SLICES").
+        for s in [sel(640, 360, false), sel(1280, 720, false)] {
+            let a = args(&s, HwAccel::None);
+            assert!(a.contains("sliced-threads=0"), "{a}");
+        }
     }
 
     #[test]

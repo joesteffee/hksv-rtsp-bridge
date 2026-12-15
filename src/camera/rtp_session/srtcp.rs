@@ -80,6 +80,52 @@ impl Srtcp {
         full[..10].try_into().unwrap()
     }
 
+    /// Inspect feedback without storing or logging session keys or packet bytes.
+    /// RFC 3550 RR block layout (24 bytes): [0..4] SSRC, [4] fraction lost,
+    /// [5..8] cumulative lost (signed 24-bit), [8..12] extended highest sequence
+    /// number (32-bit), [12..16] interarrival jitter, [16..20] LSR, [20..24] DLSR.
+    pub fn receiver_report(&self, packet: &[u8], video_ssrc: u32) -> Option<(u8, i32, u32, u32, u32, u32, [u8; 24])> {
+        // Header + SSRC, 32-bit SRTCP index and a 10-byte authentication tag.
+        let tag_at = packet.len().checked_sub(10)?;
+        let index_at = tag_at.checked_sub(4)?;
+        if index_at < 8 { return None; }
+        let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(&self.auth).ok()?;
+        mac.update(&packet[..tag_at]);
+        mac.verify_truncated_left(&packet[tag_at..]).ok()?;
+        let index = u32::from_be_bytes(packet[index_at..tag_at].try_into().ok()?);
+        let mut rtcp = packet[..index_at].to_vec();
+        if index & 0x8000_0000 != 0 {
+            let mut iv = [0; 16];
+            iv[..14].copy_from_slice(&self.salt);
+            for (i, b) in packet[4..8].iter().enumerate() { iv[4 + i] ^= b; }
+            for (i, b) in (index & 0x7fff_ffff).to_be_bytes().iter().enumerate() { iv[10 + i] ^= b; }
+            Ctr128BE::<Aes128>::new((&self.key).into(), (&iv).into()).apply_keystream(&mut rtcp[8..]);
+        }
+        let mut rest = rtcp.as_slice();
+        while rest.len() >= 4 {
+            if rest[0] >> 6 != 2 { return None; }
+            let len = (usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 1) * 4;
+            let part = rest.get(..len)?;
+            let offset = match part[1] { 200 => Some(28), 201 => Some(8), _ => None };
+            if let Some(start) = offset {
+                for report in part.get(start..)?.chunks_exact(24).take(usize::from(part[0] & 31)) {
+                    if report[..4] == video_ssrc.to_be_bytes() {
+                        let cum = i32::from_be_bytes([report[5], report[6], report[7], 0]) >> 8;
+                        let ext = u32::from_be_bytes(report[8..12].try_into().ok()?);
+                        let jit = u32::from_be_bytes(report[12..16].try_into().ok()?);
+                        let lsr = u32::from_be_bytes(report[16..20].try_into().ok()?);
+                        let dlsr = u32::from_be_bytes(report[20..24].try_into().ok()?);
+                        let mut raw = [0u8; 24];
+                        raw.copy_from_slice(report);
+                        return Some((report[4], cum, ext, jit, lsr, dlsr, raw));
+                    }
+                }
+            }
+            rest = &rest[len..];
+        }
+        None
+    }
+
     /// SR + SDES(CNAME), encrypted and authenticated. The RTP ts is extrapolated from the last packet
     /// sent, so that (NTP now <-> ts) stays consistent with the real send time.
     pub fn sender_report(&mut self, s: &Sender) -> Option<Vec<u8>> {
@@ -120,3 +166,48 @@ impl Srtcp {
         Some(p)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    #[test]
+    fn sender_report_header_is_well_formed() {
+        let mut rtcp = Srtcp::new(&SrtpParams { key: [1; 16], salt: [2; 14] }, 90_000);
+        let mut s = Sender::default();
+        s.sent(&[0x80, 99, 0, 1, 0, 0, 0, 0x40, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let p = rtcp.sender_report(&s).unwrap();
+        println!("sr hex head: {:02x?}", &p[..12]);
+        assert_eq!(&p[..4], &[0x80, 200, 0, 6], "SR header V=2 PT=200 length=6");
+    }
+
+    #[test]
+    fn authenticated_receiver_report_matches_the_video_source() {
+        let rtcp = Srtcp::new(&SrtpParams { key: [1; 16], salt: [2; 14] }, 90_000);
+        let video = 0x2132_4354u32;
+        let mut packet = [0u8; 36].to_vec();
+        packet[..4].copy_from_slice(&[0x81, 201, 0, 7]);
+        packet[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        packet[8..12].copy_from_slice(&video.to_be_bytes());
+        packet[12] = 5;
+        packet[13..16].copy_from_slice(&7u32.to_be_bytes()[1..]); // cumulative lost = 7
+        packet[16..20].copy_from_slice(&70000u32.to_be_bytes()); // extended highest seq = 70000
+        packet[20..24].copy_from_slice(&1234u32.to_be_bytes()); // interarrival jitter = 1234
+        packet[24..28].copy_from_slice(&0x1122_3344u32.to_be_bytes()); // LSR
+        packet[28..32].copy_from_slice(&0x5566_7788u32.to_be_bytes()); // DLSR
+        packet[32..36].copy_from_slice(&0x8000_0001u32.to_be_bytes());
+        let mut iv = [0; 16];
+        iv[..14].copy_from_slice(&rtcp.salt);
+        for (i, b) in packet[4..8].iter().enumerate() { iv[4 + i] ^= b; }
+        iv[13] ^= 1;
+        Ctr128BE::<Aes128>::new((&rtcp.key).into(), (&iv).into()).apply_keystream(&mut packet[8..32]);
+        packet.extend(rtcp.tag(&packet));
+        let rr = rtcp.receiver_report(&packet, video).unwrap();
+        assert_eq!((rr.0, rr.1, rr.2, rr.3, rr.4, rr.5), (5, 7, 70000, 1234, 0x1122_3344, 0x5566_7788));
+        assert_eq!(rtcp.receiver_report(&packet, video + 1), None);
+        packet[16] ^= 1;
+        assert_eq!(rtcp.receiver_report(&packet, video), None);
+    }
+}
+

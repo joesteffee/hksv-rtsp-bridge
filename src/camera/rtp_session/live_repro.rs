@@ -124,6 +124,10 @@ struct Raw {
 #[tokio::test]
 #[ignore = "requires a real camera (SPIKE_RTSP_URL, SPIKE_RTSP_MAIN_URL) and ffmpeg"]
 async fn live_session_repro() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .with_test_writer()
+        .try_init();
     let secs: u64 = std::env::var("HARNESS_SECS").map_or(30, |s| s.parse().unwrap());
     let res = std::env::var("HARNESS_RES").unwrap_or("640x360".into());
     let (w, h) = res.split_once('x').unwrap();
@@ -142,7 +146,9 @@ async fn live_session_repro() {
 
     // ffmpeg wrapped: its stderr goes to a file so we can count errors.
     let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("ffmpeg.log");
+    let log = std::env::var("HARNESS_FFMPEG_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| dir.path().join("ffmpeg.log"));
     let bin = dir.path().join("ffmpeg-wrap");
     std::fs::write(
         &bin,

@@ -175,6 +175,7 @@ async fn main() -> Result<()> {
             webrtc: webrtc.clone(),
             sessions: new_sessions(),
             hds: hds::HdsServer::new(),
+            notifier: notifier.clone(),
         });
         if !hsv3 {
             camera::recording::Recorder::new(main_stream.clone(), motion_rx.clone(), acc.clone())
@@ -210,6 +211,7 @@ async fn main() -> Result<()> {
                 webrtc,
                 sessions: new_sessions(),
                 hds: hds::HdsServer::new(),
+                notifier: lnotifier.clone(),
             });
             camera::recording::Recorder::new(main_stream.clone(), motion_rx.clone(), lacc.clone())
                 .start(&handler.hds);

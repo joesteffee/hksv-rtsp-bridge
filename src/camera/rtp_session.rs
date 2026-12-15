@@ -134,6 +134,8 @@ fn srtp_out(
     );
     let mut a: Vec<String> = Vec::new();
     let mut add = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+    // -ssrc is typed signed-int on Debian ffmpeg 5.1 and unsigned on current ffmpeg;
+    // prepare_with masks SSRCs to the 31-bit space so either accepts the decimal.
     add(&["-payload_type", &pt.to_string(), "-ssrc", &ssrc.to_string()]);
     add(&["-f", "rtp", "-srtp_out_suite", "AES_CM_128_HMAC_SHA1_80"]);
     add(&["-srtp_out_params", &key, &url]);
@@ -153,23 +155,17 @@ pub(super) struct AudioOut {
 /// Audio-only ffmpeg: A-law via stdin. The alaw demuxer counts samples (the feed is continuous),
 /// with no wall clock: bursty reads would give backwards timestamps and libopus would discard them.
 pub(super) fn audio_ffmpeg_args(ep: &EndpointRequest, a: &AudioOut, ssrc: u32) -> Vec<String> {
-    let mut v: Vec<String> = [
-        "-fflags",
-        "nobuffer",
-        "-flags",
-        "low_delay",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
-        "-f",
-        "alaw",
-        "-ar",
-        "8000",
-        "-ac",
-        "1",
-        "-i",
-        "pipe:0",
+    audio_ffmpeg_args_for_input(ep, a, ssrc, false)
+}
+
+fn audio_ffmpeg_args_for_input(ep: &EndpointRequest, a: &AudioOut, ssrc: u32, silent: bool) -> Vec<String> {
+    let input: &[&str] = if silent {
+        &["-nostdin", "-re", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono"]
+    } else {
+        &["-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0", "-f", "alaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0"]
+    };
+    let mut v: Vec<String> = input.iter().map(|arg| (*arg).into()).collect();
+    v.extend([
         "-map",
         "0:a:0",
         "-c:a",
@@ -184,9 +180,20 @@ pub(super) fn audio_ffmpeg_args(ep: &EndpointRequest, a: &AudioOut, ssrc: u32) -
         &format!("{}k", a.kbps),
         "-frame_duration",
         &a.frame_ms.to_string(),
-    ]
-    .map(String::from)
-    .to_vec();
+    ].map(String::from));
+    // Apple's HomeKit Opus receiver uses RFC 3550 timestamps at the *requested* sample rate
+    // (16 kHz: 320 ticks per 20 ms packet), not RFC 7587's 48 kHz clock that ffmpeg's RTP
+    // muxer emits (960 per packet). See go2rtc pkg/opus/homekit.go RepackToHAP: "Apple has
+    // no respect for RFC 7587 ... Apple only cares about proper timestamp based on REQUESTED
+    // sample rate". The bridge's ffmpeg is Debian 5.1 (/usr/bin/ffmpeg), whose Opus RTP muxer
+    // takes pkt pts in a 1/48000 timebase without rescaling: 320/pts per packet gives a
+    // 16000 ticks/s timestamp. (ffmpeg 6+ uses a 1/16000 tb and rescales x3 — then the
+    // expression has to be divided by 3.) `ts=` sets PTS and DTS (pts-only leaves DTS
+    // invalid: "Invalid DTS ... replacing by guess").
+    v.extend([
+        "-bsf:a".to_string(),
+        format!("setts=ts=N*{}", 16 * a.frame_ms),
+    ]);
     v.extend(srtp_out(&ep.audio_srtp, ep, ep.audio_port, a.pt, ssrc, 400));
     v
 }
@@ -392,7 +399,12 @@ impl Sessions {
             Ok(UdpSocket::from_std(s)?)
         };
         let (vsock, asock) = (sock()?, sock()?);
-        let (video_ssrc, audio_ssrc) = (rand::random::<u32>(), rand::random::<u32>());
+        // Keep SSRCs in the 31-bit space: Debian ffmpeg 5.1's RTP muxer types -ssrc
+        // as a signed int (INT_MIN..INT_MAX) while current ffmpeg types it unsigned
+        // (0..UINT32_MAX). A masked value is accepted by both; full-u32 values are
+        // rejected by one of them and kill the session ffmpeg for ~half of draws.
+        let half = |v: u32| (v & 0x7fff_ffff).max(1);
+        let (video_ssrc, audio_ssrc) = (half(rand::random::<u32>()), half(rand::random::<u32>()));
         // The announced ports are ours: that is where the RTCP comes back.
         let ctrl = req.clone();
         req.video_port = vsock.local_addr()?.port();
@@ -439,6 +451,7 @@ impl Sessions {
                 kbps: 24,
                 frame_ms: 20,
             }),
+            false,
             desc,
             |codec, req, ssrc, hw| ffmpeg_args(&tier, codec, req, ssrc, hw),
         )
@@ -464,6 +477,7 @@ impl Sessions {
             from_sub,
             medium,
             audio,
+            true,
             desc,
             |codec, req, ssrc, hw| legacy_ffmpeg_args(&sel, codec, req, ssrc, hw),
         )
@@ -476,11 +490,13 @@ impl Sessions {
         from_sub: bool,
         medium: bool,
         audio: Option<AudioOut>,
+        allow_silence: bool,
         desc: String,
         build_args: impl FnOnce(Codec, &EndpointRequest, u32, HwAccel) -> Vec<String>,
     ) -> Status {
         let stream = if from_sub { &self.sub } else { &self.main };
-        let audio = audio.filter(|_| stream.info().is_some_and(|i| i.has_audio_alaw));
+        let silent = !stream.info().is_some_and(|i| i.has_audio_alaw);
+        let audio = audio.filter(|_| !silent || allow_silence);
         let mut st = self.state.lock().unwrap();
         if st
             .entries
@@ -533,15 +549,25 @@ impl Sessions {
         };
         // A separate ffmpeg for the audio: see the module header.
         let aud = audio.and_then(
-            |a| match spawn(audio_ffmpeg_args(&lreq, &a, prep.audio_ssrc)) {
-                Ok(f) => Some((stream.subscribe_audio(), f)),
+            |a| match spawn(if silent {
+                audio_ffmpeg_args_for_input(&lreq, &a, prep.audio_ssrc, true)
+            } else {
+                audio_ffmpeg_args(&lreq, &a, prep.audio_ssrc)
+            }) {
+                Ok(f) => Some(((!silent).then(|| stream.subscribe_audio()), f)),
                 Err(e) => {
                     tracing::warn!("no audio, could not launch audio ffmpeg: {e:#}");
                     None
                 }
             },
         );
-        let (backlog, rx) = stream.subscribe();
+        let (mut backlog, rx) = stream.subscribe();
+        // Scrypted parity: a classic session starts from the live IDR, not from
+        // the ring backlog. Scrypted has no prebuffer on stream start, and the
+        // backlog drains through the pacer at a corrupted ~2x cadence (its `dt`
+        // clamps to 0.04 s on tight arrivals) — a timestamp shape the relay's own
+        // comments record iOS's jitter buffer rejecting.
+        backlog.clear();
         let release = Release {
             state: self.state.clone(),
             id: session_id,
@@ -596,8 +622,11 @@ const AUDIO_PACE: Duration = Duration::from_millis(20);
 /// the iPhone's receive buffer and the IDR is lost (without an IDR there is no image for the whole GOP).
 /// Video goes out at most 1 datagram every 2 ms (~5.5 Mbit/s): the IDR takes ~60 ms.
 const VIDEO_PACE: Duration = Duration::from_millis(2);
-/// Period of our own Sender Reports.
-const SR_EVERY: Duration = Duration::from_secs(1);
+/// Period of our own Sender Reports for video. The controller's "minimum RTCP interval"
+/// (Selected RTP Stream Configuration TLV 4) is 0.5 s for video and 5 s for audio; go2rtc
+/// sends its SRs at those intervals.
+const SR_VIDEO: Duration = Duration::from_millis(500);
+const SR_AUDIO: Duration = Duration::from_secs(5);
 
 /// Forwards what ffmpeg writes to the local socket to the controller, sending FROM the
 /// socket whose port was announced in Setup Endpoints. An iPhone connected directly over Wi-Fi only
@@ -618,15 +647,42 @@ async fn relay(local: UdpSocket, prep: Arc<Prepared>, audio: bool) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut primed = false;
+    // Diagnostics: RTP header fields are cleartext under SRTP (payload-only encryption).
+    let mut last_ts: Option<u32> = None;
+    let mut last_seq: Option<u16> = None;
+    let mut last_sent_at: Option<tokio::time::Instant> = None;
+    let mut buildup_logged = false;
+    // Send-side 5 s summary: packets sent and RTP ts advance vs wall time.
+    let mut win_pkts: u32 = 0;
+    let mut win_at = tokio::time::Instant::now();
+    let mut win_ts: Option<u32> = None;
+    // Frame-level ts deltas (a new ts = a new frame) and an RFC 3550 jitter estimate
+    // computed from our own send instants.
+    let mut frame_ts: Option<u32> = None;
+    let mut n_frames: u32 = 0;
+    let mut f_min_ms: i64 = -1;
+    let mut f_max_ms: i64 = 0;
+    let mut f_over: u32 = 0;
+    let mut f_under: u32 = 0;
+    let mut est_jitter: f64 = 0.0;
+    let mut est_max_ms: i64 = 0;
+    let mut est_big: u32 = 0;
+    let signed = |d: u32| -> i64 {
+        let x = d as i64;
+        if x > 2_147_483_647 { x - 4_294_967_296 } else { x }
+    };
     let mut b = [0u8; 2048];
     // Our own SRs with the real send clock (see `srtcp`); ffmpeg's RTCP is discarded.
+    // Audio RTP ticks advance at the 16 kHz the controller requested (see
+    // audio_ffmpeg_args_for_input), so the SR extrapolation must use that clock.
     let (srtp, hz) = if audio {
-        (&prep.req.audio_srtp, 48_000)
+        (&prep.req.audio_srtp, 16_000)
     } else {
         (&prep.req.video_srtp, 90_000)
     };
     let (mut sc, mut sender) = (srtcp::Srtcp::new(srtp, hz), srtcp::Sender::default());
-    let mut sr_tick = tokio::time::interval(SR_EVERY);
+    let hz_i = hz as i64;
+    let mut sr_tick = tokio::time::interval(if audio { SR_AUDIO } else { SR_VIDEO });
     loop {
         tokio::select! {
             r = local.recv(&mut b) => {
@@ -640,15 +696,106 @@ async fn relay(local: UdpSocket, prep: Arc<Prepared>, audio: bool) {
                 if let Some(sr) = sc.sender_report(&sender) {
                     let _ = sock.send_to(&sr, dst).await;
                 }
+                if win_at.elapsed().as_secs() >= 5 {
+                    let ms = win_at.elapsed().as_millis().max(1) as i64;
+                    let ts_delta = match (win_ts.or(last_ts), last_ts) {
+                        (Some(a), Some(b)) => signed(b.wrapping_sub(a)),
+                        _ => 0,
+                    };
+                    tracing::info!(
+                        audio,
+                        packets = win_pkts,
+                        ts_delta,
+                        elapsed_ms = ms,
+                        ts_rate = ts_delta * 1000 / ms,
+                        frames = n_frames,
+                        frame_delta_min_ms = f_min_ms,
+                        frame_delta_max_ms = f_max_ms,
+                        frame_delta_over150 = f_over,
+                        frame_delta_under20 = f_under,
+                        est_jitter_ms = est_jitter as i64,
+                        est_max_ms,
+                        est_big,
+                        "relay: send summary"
+                    );
+                    win_pkts = 0;
+                    n_frames = 0;
+                    f_min_ms = -1;
+                    f_max_ms = 0;
+                    f_over = 0;
+                    f_under = 0;
+                    est_jitter = 0.0;
+                    est_max_ms = 0;
+                    est_big = 0;
+                    win_at = tokio::time::Instant::now();
+                    win_ts = last_ts;
+                }
             }
             // Starts with ~100 ms of buffer (the demuxer delivers 6 packets every 128 ms).
             _ = tick.tick(), if q.len() > if primed || !audio { 0 } else { 5 } => {
                 primed = true;
                 // If it builds up (>10 packets = 200 ms) it is drained faster instead of growing.
                 let k = if q.len() > if audio { 10 } else { 60 } { 2 } else { 1 };
+                if !audio && !buildup_logged && q.len() > 60 {
+                    buildup_logged = true;
+                    tracing::warn!(queue = q.len(), "relay: video queue buildup");
+                }
                 for p in q.drain(..k.min(q.len())) {
                     sender.sent(&p);
-                    let _ = sock.send_to(&p, dst).await;
+                    if p.len() >= 12 {
+                        win_pkts = win_pkts.wrapping_add(1);
+                        let ts = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+                        let seq = u16::from_be_bytes([p[2], p[3]]);
+                        let now_i = tokio::time::Instant::now();
+                        if let Some(prev) = last_ts {
+                            let d = signed(ts.wrapping_sub(prev));
+                            if d.abs() > hz_i {
+                                tracing::warn!(audio, prev_ts = prev, ts, delta_ms = d * 1000 / hz_i, "relay: ts jump");
+                            }
+                            if let Some(pa) = last_sent_at {
+                                let el_ticks = now_i.duration_since(pa).as_micros() as i64 * hz_i / 1_000_000;
+                                let diff_ms = (el_ticks - d).abs() * 1000 / hz_i;
+                                est_jitter += (diff_ms as f64 - est_jitter) / 16.0;
+                                if diff_ms > est_max_ms {
+                                    est_max_ms = diff_ms;
+                                }
+                                if diff_ms > 45 {
+                                    est_big += 1;
+                                }
+                            }
+                            if !audio && frame_ts != Some(ts) {
+                                let fms = d * 1000 / hz_i;
+                                n_frames += 1;
+                                if f_min_ms < 0 || fms < f_min_ms {
+                                    f_min_ms = fms;
+                                }
+                                if fms > f_max_ms {
+                                    f_max_ms = fms;
+                                }
+                                if fms > 150 {
+                                    f_over += 1;
+                                }
+                                if fms < 20 {
+                                    f_under += 1;
+                                }
+                            }
+                            if let Some(ps) = last_seq {
+                                let gap = seq.wrapping_sub(ps);
+                                if gap > 1 {
+                                    tracing::warn!(audio, from = ps, to = seq, missing = gap - 1, "relay: seq gap");
+                                }
+                            }
+                        } else {
+                            tracing::info!(audio, ts, "relay: first packet sent");
+                        }
+                        frame_ts = Some(ts);
+                        last_ts = Some(ts);
+                        last_seq = Some(seq);
+                        last_sent_at = Some(now_i);
+                    }
+                    if let Err(e) = sock.send_to(&p, dst).await {
+                        tracing::warn!(audio, error = %e, "relay: send failed");
+                    }
                 }
             }
         }
@@ -673,8 +820,13 @@ fn spawn_writer(
     tx
 }
 
-/// Maximum delay the video pacer can add to a frame.
-const VIDEO_MAX_DELAY: Duration = Duration::from_millis(250);
+/// Maximum delay the video pacer can add to a frame. The ingest delivers frames in bursts
+/// (several frames at once, e.g. 5 every ~400 ms on the driveway sub stream); a burst needs
+/// burst_len * avg of schedule. With 250 ms, frames 4..5 of a 5-frame burst were clamped to
+/// now+250 ms, went out back-to-back (3 ms apart) followed by a 250 ms gap — the same
+/// 0/2 ms + 150+ ms timestamp shape the pacer exists to remove (the iPhone reported ~0.8 s
+/// interarrival jitter with exactly these clumps in its RR). 1 s keeps the smoothing intact.
+const VIDEO_MAX_DELAY: Duration = Duration::from_millis(1000);
 
 /// Like `spawn_writer`, but delivers frames to ffmpeg at an even cadence. The camera emits them in
 /// bursts (the IDR arrives ~150-200 ms late and the following ones all at once) and ffmpeg, with
@@ -695,22 +847,63 @@ fn spawn_paced_writer(
             None::<tokio::time::Instant>,
             0.08f64,
         );
+        // Input stats (5 s window): inter-arrival of frames from the ingest, and how often the
+        // schedule is behind (`late`: due was in the past -> written at `now`).
+        let mut p_cnt: u32 = 0;
+        let mut p_at = tokio::time::Instant::now();
+        let mut p_min: i64 = i64::MAX;
+        let mut p_max: i64 = 0;
+        let mut p_over: u32 = 0;
+        let mut p_under: u32 = 0;
+        let mut p_late: u32 = 0;
+        let mut p_maxq: usize = 0;
         loop {
-            let due = q.front().map(|x| x.1);
+            let due = q.front().map(|x: &(bytes::Bytes, tokio::time::Instant)| x.1);
             tokio::select! {
                 b = rx.recv() => {
                     let Some(b) = b else { break };
                     let now = tokio::time::Instant::now();
                     if let Some(p) = prev {
-                        let dt = (now - p).as_secs_f64().clamp(0.04, 0.25);
+                        let raw = (now - p).as_secs_f64();
+                        let dt = raw.clamp(0.04, 0.25);
                         avg = avg * 0.98 + dt * 0.02;
+                        let ms = (raw * 1000.0) as i64;
+                        if ms < p_min { p_min = ms; }
+                        if ms > p_max { p_max = ms; }
+                        if ms > 150 { p_over += 1; }
+                        if ms < 20 { p_under += 1; }
                     }
                     prev = Some(now);
-                    let s = last.map_or(now, |l| {
-                        (l + Duration::from_secs_f64(avg)).clamp(now, now + VIDEO_MAX_DELAY)
-                    });
+                    p_cnt += 1;
+                    let proposed = last.map(|l| l + Duration::from_secs_f64(avg));
+                    if proposed.is_some_and(|p| p < now) {
+                        p_late += 1;
+                    }
+                    let s = proposed.map_or(now, |p| p.clamp(now, now + VIDEO_MAX_DELAY));
                     last = Some(s);
                     q.push_back((b, s));
+                    if q.len() > p_maxq { p_maxq = q.len(); }
+                    if p_at.elapsed().as_secs() >= 5 {
+                        tracing::info!(
+                            frames = p_cnt,
+                            dt_min_ms = p_min,
+                            dt_max_ms = p_max,
+                            dt_over150 = p_over,
+                            dt_under20 = p_under,
+                            avg_ms = (avg * 1000.0) as i64,
+                            late = p_late,
+                            max_queue = p_maxq,
+                            "pacer: input summary"
+                        );
+                        p_cnt = 0;
+                        p_min = i64::MAX;
+                        p_max = 0;
+                        p_over = 0;
+                        p_under = 0;
+                        p_late = 0;
+                        p_maxq = 0;
+                        p_at = tokio::time::Instant::now();
+                    }
                 }
                 _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                     let (b, _) = q.pop_front().unwrap();
@@ -775,7 +968,7 @@ impl VideoFeed {
     }
 }
 
-type AudioFeed = (tokio::sync::broadcast::Receiver<AudioPacket>, Ffmpeg);
+type AudioFeed = (Option<tokio::sync::broadcast::Receiver<AudioPacket>>, Ffmpeg);
 
 async fn run(
     mut ff: Ffmpeg,
@@ -789,7 +982,7 @@ async fn run(
     let (mut arx, mut aff, mut atx) = match audio {
         Some((r, mut f)) => {
             let tx = f.take_stdin().map(|s| spawn_writer(s, 256));
-            (Some(r), Some(f), tx)
+            (r, Some(f), tx)
         }
         None => (None, None, None),
     };
@@ -797,12 +990,35 @@ async fn run(
         return;
     };
     let mut feed = VideoFeed::new(stream.codec(), spawn_paced_writer(stdin, 256));
+    // Scrypted parity (camera-streaming.ts `waitForFirstVideoRtcp`): give the
+    // controller up to 1 s to prove its UDP receive path with the first RTCP
+    // packet before a single video datagram goes out. An IDR lost while the
+    // iPhone's receive path is still coming up means no picture for a whole GOP
+    // (see the `VIDEO_PACE` comment). Proceed on timeout, like Scrypted.
+    {
+        let mut probe = [0u8; 1500];
+        match tokio::time::timeout(Duration::from_secs(1), prep.vsock.recv(&mut probe)).await {
+            Ok(Ok(n)) => tracing::info!(
+                session = %hex::encode(&prep.req.session_id[..4]),
+                n,
+                "controller RTCP seen; starting video"
+            ),
+            _ => tracing::warn!(
+                session = %hex::encode(&prep.req.session_id[..4]),
+                "no controller RTCP within 1 s of start; starting anyway (routing/firewall?)"
+            ),
+        }
+    }
     for f in &backlog {
         if feed.send(f).is_err() {
             return;
         }
     }
     let mut deadline = Instant::now() + RTCP_TIMEOUT;
+    let mut last_video_report = None::<Instant>;
+    let video_control = srtcp::Srtcp::new(&prep.req.video_srtp, 90_000);
+    let mut last_audio_report = None::<Instant>;
+    let audio_control = srtcp::Srtcp::new(&prep.req.audio_srtp, 16_000);
     let (mut vb, mut ab) = ([0u8; 1500], [0u8; 1500]);
     loop {
         tokio::select! {
@@ -864,8 +1080,33 @@ async fn run(
                 tracing::warn!("session: ffmpeg exited");
                 break;
             }
-            _ = prep.vsock.recv_from(&mut vb) => deadline = Instant::now() + RTCP_TIMEOUT,
-            _ = prep.asock.recv_from(&mut ab) => deadline = Instant::now() + RTCP_TIMEOUT,
+            result = prep.vsock.recv_from(&mut vb) => {
+                if let Ok((n, _)) = result {
+                    let now = Instant::now();
+                    deadline = now + RTCP_TIMEOUT;
+                    if last_video_report.is_none_or(|last| now.duration_since(last).as_secs() >= 5) {
+                        if let Some((fraction_lost, cum_lost, ext_seq, jitter, lsr, dlsr, raw)) = video_control.receiver_report(&vb[..n], prep.video_ssrc) {
+                            tracing::info!(session = %hex::encode(&prep.req.session_id[..4]), fraction_lost, cum_lost, ext_seq, jitter, jitter_ms = jitter / 90, lsr, dlsr, raw = %hex::encode(&raw), "video receiver report");
+                            last_video_report = Some(now);
+                        } else if last_video_report.is_none() {
+                            tracing::info!(session = %hex::encode(&prep.req.session_id[..4]), packet_type = vb.get(1).copied().unwrap_or_default(), "video feedback without matching authenticated receiver report");
+                            last_video_report = Some(now);
+                        }
+                    }
+                }
+            },
+            result = prep.asock.recv_from(&mut ab) => {
+                if let Ok((n, _)) = result {
+                    let now = Instant::now();
+                    deadline = now + RTCP_TIMEOUT;
+                    if last_audio_report.is_none_or(|last| now.duration_since(last).as_secs() >= 5) {
+                        if let Some((fraction_lost, cum_lost, ext_seq, jitter, lsr, dlsr, raw)) = audio_control.receiver_report(&ab[..n], prep.audio_ssrc) {
+                            tracing::info!(session = %hex::encode(&prep.req.session_id[..4]), fraction_lost, cum_lost, ext_seq, jitter, jitter_ms = jitter / 16, lsr, dlsr, raw = %hex::encode(&raw), "audio receiver report");
+                            last_audio_report = Some(now);
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::info!("session: no receiver RTCP for 30 s, ending");
                 break;
@@ -1088,20 +1329,22 @@ mod tests {
             feed.send(&pk).await.unwrap();
         }
         let (mut buf, mut t, mut sr) = ([0u8; 64], vec![], 0);
-        for _ in 0..9 {
+        while t.len() < 8 {
             let (n, src) = tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(src.port(), prep.asock.local_addr().unwrap().port());
             if buf[1] == 200 {
-                sr += 1; // our own SR (encrypted: header in clear, PT 200) right after the 1st packet
+                sr += 1; // our own SR (encrypted: header in clear, PT 200)
                 assert_eq!(n, 58);
             } else {
                 t.push(Instant::now());
             }
         }
-        assert_eq!(sr, 1);
+        // Audio SRs go out at the controller's 5 s minimum RTCP interval (TLV 4), so this
+        // 40 ms burst may not see one at all.
+        assert!(sr <= 1);
         // 8 RTP packets: from the 6th to the 8th they already go one per 20 ms.
         assert!(
             t[7] - t[2] >= Duration::from_millis(60),
@@ -1129,7 +1372,9 @@ mod tests {
         assert_eq!(s.start(cmd(a, 2)).await, Status::Success);
         tokio::time::sleep(Duration::from_secs(20)).await;
         assert_eq!(s.active(), 1);
-        tokio::time::sleep(Duration::from_secs(11)).await;
+        // The session starts with the 1 s first-RTCP probe, so the 30 s RTCP
+        // deadline is ~31 s after `start`, not 30.
+        tokio::time::sleep(Duration::from_secs(12)).await;
         assert_eq!(s.active(), 0);
         // quota released
         assert_eq!(s.start(cmd(b, 2)).await, Status::Success);
@@ -1164,7 +1409,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(s.active(), 1);
         m.disconnect();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The loop is in the 1 s first-RTCP probe at session start and subscribes
+        // to the stream only after it, so the disconnect is seen up to 1 s late.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(s.active(), 0);
     }
 

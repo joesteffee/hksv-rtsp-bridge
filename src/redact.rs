@@ -33,10 +33,10 @@ fn redact_userinfo(url: &str) -> String {
     )
 }
 
-/// Replaces the value of `user=` and `password=` in path params (iCSee).
-/// The value ends at `&`, a space, or end of text.
+/// Masks iCSee's `user`/`password` path parameters and Hearthcam's RTSP query `token`.
+/// The value ends at `&`, whitespace, or end of text.
 fn redact_path_params(url: &str) -> String {
-    const KEYS: [&str; 2] = ["user=", "password="];
+    const KEYS: [&str; 3] = ["user=", "password=", "token="];
     let bytes = url.as_bytes();
     let mut out = String::with_capacity(url.len());
     let mut i = 0;
@@ -87,6 +87,14 @@ mod tests {
         assert_eq!(
             redact("dvrip://admin@192.168.50.23:34567"),
             "dvrip://***@192.168.50.23:34567"
+        );
+    }
+
+    #[test]
+    fn redacts_restream_query_token() {
+        assert_eq!(
+            redact("rtsp://192.0.2.1:8554/front/main?token=fixture-secret&option=1"),
+            "rtsp://192.0.2.1:8554/front/main?token=***&option=1",
         );
     }
 
