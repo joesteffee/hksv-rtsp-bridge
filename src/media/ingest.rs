@@ -18,6 +18,7 @@ use retina::client::{
     TcpTransportOptions, Transport,
 };
 use retina::codec::{CodecItem, FrameFormat, ParametersRef};
+use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 
 use super::ring::Ring;
@@ -224,7 +225,72 @@ impl ParamCache {
     }
 }
 
-async fn session(inner: &Inner, url: &str, backoff: &mut Duration) -> Result<()> {
+/// Aborts the ffmpeg audio reader when the RTSP session ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Audio for streams whose audio is not G.711 A-law (the restream carries AAC-LC
+/// 16 kHz mono): a small ffmpeg decodes it to A-law 8 kHz mono and publishes it on
+/// the same `audio` channel the PCMA ingest path feeds ("has_audio_alaw").
+async fn audio_reader(inner: Arc<Inner>, url: String) {
+    loop {
+        match audio_reader_once(&inner, &url).await {
+            Ok(()) => tracing::warn!(url = %redact(&url), "audio ffmpeg ended (EOF)"),
+            Err(e) => {
+                tracing::warn!(url = %redact(&url), "audio ffmpeg: {}", redact(&format!("{e:#}")))
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn audio_reader_once(inner: &Arc<Inner>, url: &str) -> Result<()> {
+    let args: Vec<String> = [
+        "-rtsp_transport",
+        "tcp",
+        "-i",
+        url,
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "pcm_alaw",
+        "-ar",
+        "8000",
+        "-ac",
+        "1",
+        "-f",
+        "alaw",
+        "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut f = super::ffmpeg::Ffmpeg::spawn(args)?;
+    let mut out = f.take_stdout().context("no stdout")?;
+    let mut buf = [0u8; 320]; // 40 ms at 8 kHz
+    let mut pts = 0i64;
+    loop {
+        let n = out.read(&mut buf).await.context("reading audio ffmpeg")?;
+        if n == 0 {
+            return Ok(());
+        }
+        // Clone the sender for this send only: on a dropped RTSP session `run`
+        // replaces the channel, and that is what closes the session receivers.
+        let tx = inner.audio.lock().unwrap().clone();
+        let _ = tx.send(AudioPacket {
+            pts,
+            alaw: Bytes::copy_from_slice(&buf[..n]),
+        });
+        pts += n as i64;
+    }
+}
+
+async fn session(inner: &Arc<Inner>, url: &str, backoff: &mut Duration) -> Result<()> {
     let parsed = url::Url::parse(url).context("invalid RTSP URL")?;
     // Some cameras (H.264 firmware) answer each SETUP with a different Session id: keep the first.
     let opts = SessionOptions::default().session_id(SessionIdPolicy::UseFirst);
@@ -244,16 +310,21 @@ async fn session(inner: &Inner, url: &str, backoff: &mut Duration) -> Result<()>
         .streams()
         .iter()
         .position(|s| s.media() == "audio" && s.encoding_name().eq_ignore_ascii_case("pcma"));
+    // Any other audio track (AAC-LC in our restream): ingested by `audio_reader`.
+    let other_audio = ai.is_none() && s.streams().iter().any(|s| s.media() == "audio");
     let opts = || SetupOptions::default().transport(Transport::Tcp(TcpTransportOptions::default()));
     s.setup(vi, opts().frame_format(FrameFormat::SIMPLE))
         .await?;
     if let Some(ai) = ai {
         s.setup(ai, opts()).await?;
     }
-    let has_audio = ai.is_some();
+    let has_audio = ai.is_some() || other_audio;
     // Permissive: the camera does not send rtptime in the audio stream's PLAY.
     let play = PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Permissive);
     let mut d = s.play(play).await?.demuxed()?;
+    // Killed when this session ends (early return or error).
+    let _audio_reader = other_audio
+        .then(|| AbortOnDrop(tokio::spawn(audio_reader(inner.clone(), url.to_string()))));
     tracing::info!(url = %redact(url), has_audio, "RTSP ingest connected");
     inner.connected.store(true, Ordering::Relaxed);
 
