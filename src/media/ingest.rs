@@ -258,6 +258,10 @@ async fn audio_reader_once(inner: &Arc<Inner>, url: &str) -> Result<()> {
         "-vn",
         "-map",
         "0:a:0",
+        // The restream packs several AAC frames per RTP packet with irregular pts; number
+        // the decoded frames ourselves so the a-law muxer sees monotonic dts.
+        "-af",
+        "asetpts=N/SR/TB",
         "-c:a",
         "pcm_alaw",
         "-ar",

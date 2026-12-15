@@ -185,15 +185,18 @@ fn audio_ffmpeg_args_for_input(ep: &EndpointRequest, a: &AudioOut, ssrc: u32, si
     // (16 kHz: 320 ticks per 20 ms packet), not RFC 7587's 48 kHz clock that ffmpeg's RTP
     // muxer emits (960 per packet). See go2rtc pkg/opus/homekit.go RepackToHAP: "Apple has
     // no respect for RFC 7587 ... Apple only cares about proper timestamp based on REQUESTED
-    // sample rate". The bridge's ffmpeg is Debian 5.1 (/usr/bin/ffmpeg), whose Opus RTP muxer
-    // takes pkt pts in a 1/48000 timebase without rescaling: 320/pts per packet gives a
-    // 16000 ticks/s timestamp. (ffmpeg 6+ uses a 1/16000 tb and rescales x3 — then the
-    // expression has to be divided by 3.) `ts=` sets PTS and DTS (pts-only leaves DTS
-    // invalid: "Invalid DTS ... replacing by guess").
-    v.extend([
-        "-bsf:a".to_string(),
-        format!("setts=ts=N*{}", 16 * a.frame_ms),
-    ]);
+    // sample rate". ffmpeg 5.x takes pkt pts in a 1/48000 timebase without rescaling, so
+    // 320 pts per packet gives a 16000 ticks/s timestamp. ffmpeg 6+ uses a 1/16000 tb and
+    // the Opus RTP muxer rescales x3, so the step has to be divided by 3 (integer
+    // truncation gives 318/321 ticks per packet, averaging 320). `ts=` sets PTS and DTS
+    // (pts-only leaves DTS invalid: "Invalid DTS ... replacing by guess").
+    let ticks = 16 * a.frame_ms;
+    let bsf = if crate::media::ffmpeg::ffmpeg_major() >= 6 {
+        format!("setts=ts=N*{ticks}/3")
+    } else {
+        format!("setts=ts=N*{ticks}")
+    };
+    v.extend(["-bsf:a".to_string(), bsf]);
     v.extend(srtp_out(&ep.audio_srtp, ep, ep.audio_port, a.pt, ssrc, 400));
     v
 }

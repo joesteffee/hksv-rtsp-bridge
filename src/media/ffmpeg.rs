@@ -57,6 +57,30 @@ impl LogDedup {
     }
 }
 
+/// Major version of the ffmpeg the bridge runs (`HKSV_RTSP_BRIDGE_FFMPEG` or `ffmpeg` on
+/// PATH). Date/git builds ("N-129876-...") report 99 so they count as >= 6.
+pub fn ffmpeg_major() -> u32 {
+    static MAJOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let bin = std::env::var("HKSV_RTSP_BRIDGE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        let out = std::process::Command::new(&bin)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .output()
+            .ok();
+        let text = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        // "ffmpeg version 5.1.7-0+deb12u1 ..." / "ffmpeg version N-129876-g... ..."
+        text.lines()
+            .next()
+            .and_then(|l| l.strip_prefix("ffmpeg version "))
+            .and_then(|v| v.split('.').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(99)
+    })
+}
+
 pub struct Ffmpeg {
     child: Child,
     stdin: Option<ChildStdin>,
